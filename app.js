@@ -1,4 +1,5 @@
 import { firebaseConfig } from './config.js';
+import { CATS, guessCat } from './categorii.js';
 
 const $ = (s) => document.querySelector(s);
 const LS = {
@@ -40,7 +41,7 @@ function parseItems(text) {
 const configured = firebaseConfig && firebaseConfig.apiKey && !firebaseConfig.apiKey.includes('PUNE_AICI');
 
 function localStore(code) {
-  const ki = `lista:${code}:items`, kh = `lista:${code}:history`;
+  const ki = `lista:${code}:items`, kh = `lista:${code}:history`, kc = `lista:${code}:cats`;
   let items = LS.get(ki, {}), hist = LS.get(kh, {});
   let onItems = () => {}, onHist = () => {};
   const save = () => { LS.set(ki, items); onItems({ ...items }); };
@@ -48,6 +49,8 @@ function localStore(code) {
     mode: 'local',
     subscribe(cb) { onItems = cb; cb({ ...items }); },
     onHistory(cb) { onHist = cb; cb({ ...hist }); },
+    onCats(cb) { this._c = cb; cb(LS.get(kc, {})); },
+    setCat(k, v) { const m = LS.get(kc, {}); if (v) m[k] = v; else delete m[k]; LS.set(kc, m); this._c && this._c(m); },
     onConn(cb) { cb(true); },
     add(it) { const id = 'l' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); items[id] = it; save(); return id; },
     put(id, it) { items[id] = it; save(); },
@@ -70,6 +73,8 @@ async function cloudStore(code) {
     mode: 'cloud',
     subscribe(cb) { onValue(ref(db, base + '/items'), (s) => cb(s.val() || {}), (e) => toast('Eroare de acces: ' + e.code)); },
     onHistory(cb) { onValue(ref(db, base + '/history'), (s) => cb(s.val() || {})); },
+    onCats(cb) { onValue(ref(db, base + '/cats'), (s) => cb(s.val() || {})); },
+    setCat(k, v) { set(ref(db, `${base}/cats/${k}`), v || null).catch(() => toast('Categoria nu s-a putut salva')); },
     onConn(cb) { onValue(ref(db, '.info/connected'), (s) => cb(!!s.val())); },
     add(it) { const r = push(ref(db, base + '/items')); set(r, it); return r.key; },
     put(id, it) { set(ref(db, `${base}/items/${id}`), it); },
@@ -83,6 +88,8 @@ async function cloudStore(code) {
 let store = null;
 let items = {};
 let histData = {};
+let catMap = {}; // corecturile voastre: produs → categorie, comune pe ambele telefoane
+const catOf = (name) => (CATS.some((c) => c.id === catMap[keyOf(name)]) ? catMap[keyOf(name)] : guessCat(name));
 let me = LS.get('lista:me', '');
 let code = LS.get('lista:code', '');
 let lastSeen = LS.get('lista:lastSeen', 0);
@@ -153,6 +160,7 @@ async function start() {
     $('#localBanner').innerHTML = '⚠️ Nu mă pot conecta la Firebase, deci lista e doar pe acest telefon.<br><small>Eroare: <b>' +
       esc((e && (e.code || e.message)) || String(e)) + '</b></small><br><button class="btn ghost" style="margin-top:8px" onclick="location.reload()">🔄 Încearcă din nou</button>';
   }
+  if (store.mode === 'cloud') catMap = LS.get(`lista:${code}:catcache`, {});
   store.onConn((on) => {
     $('#dot').className = 'dot ' + (on ? 'on' : 'off');
     $('#statusTxt').textContent = store.mode === 'local' ? 'doar pe acest telefon'
@@ -163,6 +171,7 @@ async function start() {
     if (store.mode === 'cloud') LS.set(`lista:${code}:cache`, items);
     render();
   });
+  store.onCats((m) => { catMap = m || {}; if (store.mode === 'cloud') LS.set(`lista:${code}:catcache`, catMap); render(); });
   setTimeout(() => LS.set('lista:lastSeen', Date.now()), 1500);
   if (wantVoice) startVoice();
 }
@@ -245,8 +254,12 @@ function render() {
       ? `<div class="empty"><div class="big">🎉</div><p><b>Gata, ați luat tot!</b><br>Puteți goli produsele cumpărate mai jos.</p></div>`
       : `<div class="empty"><div class="big">🛍️</div><p><b>Lista e goală.</b><br>Scrie un produs sau apasă microfonul și spune ce trebuie luat.</p></div>`;
   } else {
-    todo.sort((a, b) => (b[1].urgent ? 1 : 0) - (a[1].urgent ? 1 : 0) || (a[1].ts || 0) - (b[1].ts || 0));
-    $('#list').innerHTML = `<ul class="items">${todo.map(([id, v]) => itemHTML(id, v)).join('')}</ul>`;
+    todo.sort((a, b) => (b[1].urgent ? 1 : 0) - (a[1].urgent ? 1 : 0) || String(a[1].name).localeCompare(String(b[1].name), 'ro'));
+    const groups = {};
+    for (const it of todo) (groups[catOf(it[1].name)] ||= []).push(it);
+    $('#list').innerHTML = CATS.filter((c) => groups[c.id]).map((c) =>
+      `<div class="group" data-cat="${c.id}"><h3><span class="cat-em">${c.emoji}</span>${c.name}<span class="cat-n">${groups[c.id].length}</span></h3>
+      <ul class="items">${groups[c.id].map(([id, v]) => itemHTML(id, v)).join('')}</ul></div>`).join('');
   }
 
   $('#doneWrap').hidden = !done.length;
@@ -284,16 +297,22 @@ $('#btnClear').onclick = () => {
 };
 
 /* ---------- Editare ---------- */
+let edCatStart = '';
+$('#edCat').innerHTML = CATS.map((c) => `<option value="${c.id}">${c.emoji} ${c.name}</option>`).join('');
 function openEdit(id) {
   const v = items[id]; if (!v) return;
   editingId = id;
   $('#edName').value = v.name; $('#edQty').value = v.qty || ''; $('#edNote').value = v.note || '';
   $('#edUrgent').checked = !!v.urgent;
+  $('#edCat').value = edCatStart = catOf(v.name);
   $('#editSheet').hidden = false;
 }
 $('#editForm').addEventListener('submit', (e) => {
   e.preventDefault();
   if (!editingId) return;
+  const newName = $('#edName').value.trim(), newCat = $('#edCat').value;
+  // reținem categoria doar dacă ai schimbat-o tu; altfel rămâne cea automată
+  if (newCat !== edCatStart) store.setCat(keyOf(newName), newCat === guessCat(newName) ? null : newCat);
   store.patch(editingId, {
     name: cap($('#edName').value.trim()), qty: $('#edQty').value.trim(),
     note: $('#edNote').value.trim(), urgent: $('#edUrgent').checked
